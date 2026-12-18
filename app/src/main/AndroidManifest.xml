@@ -27,5 +27,41 @@
             android:name=".CacheShredderJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />
+
+        <receiver
+            android:name=".CalcWidgetProvider"
+            android:exported="false"
+            android:label="Calu Calculator">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_calc_info" />
+        </receiver>
+
+        <receiver
+            android:name=".HistoryWidgetProvider"
+            android:exported="false"
+            android:label="Calu History">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_history_info" />
+        </receiver>
+
+        <receiver
+            android:name=".ConverterWidgetProvider"
+            android:exported="false"
+            android:label="Calu Converter">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_converter_info" />
+        </receiver>
     </application>
 </manifest>

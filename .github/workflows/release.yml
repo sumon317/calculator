@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # The runner is disposable, so the signing key is never stored in the
+      # checkout - it is re-materialized from repo secrets at build time.
+      - name: Materialize signing key from secrets
+        env:
+          RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE" ]; then
+            printf '%s' "$RELEASE_KEYSTORE" | base64 --decode > calc-release.jks
+            printf 'storeFile=calc-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$RELEASE_STORE_PASSWORD" "$RELEASE_KEY_ALIAS" "$RELEASE_KEY_PASSWORD" > keystore.properties
+            echo "Signing with the release key."
+          else
+            echo "RELEASE_KEYSTORE unset - falling back to debug signing."
+          fi
+
+      - name: Test and build release APK
+        run: bash ./gradlew :app:testDebugUnitTest :app:assembleRelease
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK_NAME="calu-${GITHUB_REF_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          is_prerelease="false"
+          case "$GITHUB_REF_NAME" in
+            *-beta*|*-alpha*|*-rc*|*-pre*|*beta*|*alpha*|*rc*) is_prerelease="true" ;;
+          esac
+          if [ "$is_prerelease" = "true" ]; then
+            gh release create "$GITHUB_REF_NAME" "$APK_NAME" \
+              --title "Calu ${GITHUB_REF_NAME}" \
+              --notes "Calu ${GITHUB_REF_NAME} - beta pre-release." \
+              --prerelease \
+              --latest=false
+          else
+            gh release create "$GITHUB_REF_NAME" "$APK_NAME" \
+              --title "Calu ${GITHUB_REF_NAME}" \
+              --notes "Calu ${GITHUB_REF_NAME}." \
+              --latest
+          fi

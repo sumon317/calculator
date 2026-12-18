@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_history_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@drawable/widget_bg"
+    android:padding="12dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.16"
+        android:text="HISTORY"
+        android:textColor="#A78F76"
+        android:textSize="9sp" />
+
+    <TextView
+        android:id="@+id/widget_history_body"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="start"
+        android:maxLines="4"
+        android:paddingTop="5dp"
+        android:text="No history yet"
+        android:textColor="#F7EFE4"
+        android:textSize="12sp" />
+</LinearLayout>

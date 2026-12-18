@@ -51,6 +51,26 @@ public class EvalTest {
         eq("PI*2", Math.PI * 2);
         eq("\u221A81\u00D72\u00F73\u22121", 5); // √81 × 2 ÷ 3 − 1
 
+        // Extended scientific functions
+        eq("LOG(100)", 2);
+        eq("LOG(1000)", 3);
+        eq("EXP(0)", 1);
+        eq("EXP(1)", Math.E);
+        eq("ABS(-7)", 7);
+        eq("ABS(3-9)", 6);
+        eq("ASIN(0.5)", 30);        // DEG mode
+        eq("ACOS(0.5)", 60);
+        eq("ATAN(1)", 45);
+        eq("SINH(0)", 0);
+        eq("COSH(0)", 1);
+        eq("TANH(0)", 0);
+        eq("2^3^2", 512);
+        eq("5^-1", 0.2);
+        eq("8^(1/3)", 2);
+        // RAD mode
+        rad("ASIN(0.5)", Math.PI / 6);
+        rad("ATAN(1)", Math.PI / 4);
+
         thr("1/0", "div0");
         thr("SQRT-4", "sqrt<0");
         thr("TAN(90)", "tan90");
@@ -81,6 +101,19 @@ public class EvalTest {
             if (!ok) fails++;
         } catch (Exception ex) {
             System.out.println("FAIL " + e + " threw " + ex);
+            fails++;
+        }
+    }
+
+    static void rad(String e, double want) {
+        try {
+            double got = CalcActivity.Expr.eval(e, false);
+            boolean ok = Math.abs(got - want) <= 1e-10 * Math.max(1, Math.abs(want));
+            System.out.println((ok ? "ok   " : "FAIL ") + e + " [RAD] = " + got
+                    + (ok ? "" : "  want " + want));
+            if (!ok) fails++;
+        } catch (Exception ex) {
+            System.out.println("FAIL " + e + " [RAD] threw " + ex);
             fails++;
         }
     }

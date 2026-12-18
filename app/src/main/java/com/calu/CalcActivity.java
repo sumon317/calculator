@@ -1,8 +1,10 @@
 package com.calu;
 
 import android.app.Activity;
+import android.appwidget.AppWidgetManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -21,24 +23,34 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.view.Window;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.util.ArrayList;
@@ -103,9 +115,16 @@ public class CalcActivity extends Activity {
             T_TEXT = 10, T_MUTED = 11, T_SCI_TX = 12, T_ON_ACCENT = 13,
             T_DIS_FILL = 14, T_DIS_TX = 15, T_ERR = 16, T_IS_LIGHT = 17;
 
+    private static final int MP = LinearLayout.LayoutParams.MATCH_PARENT;
+    private static final int WC = LinearLayout.LayoutParams.WRAP_CONTENT;
+
     private static final String BKSP_LABEL = String.valueOf((char) 0x232B);
     private static final String SQRT_LABEL = String.valueOf((char) 0x221A);
     private static final String PI_LABEL = String.valueOf((char) 0x03C0);
+    private static final String SQ_LABEL = "x\u00B2";
+    private static final String CUBE_LABEL = "x\u00B3";
+    private static final String INV_LABEL = "1/x";
+    private static final String NROOT_LABEL = "\u207F\u221A";
 
     // Portrait basic rows (4 cols x 5 rows)
     private static final String[][] PORTRAIT_BASIC_ROWS = {
@@ -114,12 +133,6 @@ public class CalcActivity extends Activity {
         { "4", "5", "6", "-" },
         { "1", "2", "3", "+" },
         { "0", ".", BKSP_LABEL, "=" }
-    };
-
-    // Portrait scientific drawer rows (4 cols x 2 rows)
-    private static final String[][] PORTRAIT_SCI_ROWS = {
-        { "sin", "cos", "tan", PI_LABEL },
-        { "ln", "%", "^", SQRT_LABEL }
     };
 
     // Landscape unified 6-column ergonomic rows (6 cols x 5 rows)
@@ -133,70 +146,42 @@ public class CalcActivity extends Activity {
 
     private LinearLayout rootLayout;
     private LinearLayout displayWell;
-    private HorizontalScrollView historyScroll;
-    private LinearLayout historyStrip;
     private TextView exprView;
     private TextView disp;
     private TextView statusBadge;
     private Button degBtn;
-    private Button themeBtn;
     private Button toggleBtn;
     private LinearLayout keypadContainer;
     private Button eqBtn;
 
     private String expr = "";
+    private int cursor = 0;           // caret index inside expr (0..expr.length())
+    private boolean editing = false;  // show the caret only after the user taps the readout
+    private int[] lastRawMap;         // rendered char -> raw expr index, for tap-to-place caret
     private String lastHistoryLine = "";
     private boolean fresh = false;     // true right after '='
     private boolean expanded = false;  // scientific drawer in portrait
     private boolean degMode = true;    // true = DEG, false = RAD
     private int themeIdx = 0;          // 0 = Espresso, 1 = Obsidian, 2 = Daylight
-    private final ArrayList<String> sessionHistory = new ArrayList<String>(); // RAM-only
-
-    private void loadPersistedTheme() {
-        File file = new File(getFilesDir(), "theme.bin");
-        if (!file.exists()) return;
-        try (FileInputStream fis = new FileInputStream(file)) {
-            int val = fis.read();
-            if (val >= 0 && val < THEMES.length) {
-                themeIdx = val;
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void persistTheme() {
-        final int current = themeIdx;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                File file = new File(getFilesDir(), "theme.bin");
-                try (FileOutputStream fos = new FileOutputStream(file, false)) {
-                    fos.write(current);
-                    fos.getFD().sync();
-                } catch (Exception ignored) {
-                }
-            }
-        }).start();
-    }
+    private CaluSettings settings;
+    private boolean settingsOpen = false;
+    private Runnable pendingWidgetRefresh;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
 
-        loadPersistedTheme();
+        settings = CaluSettings.load(this);
+        themeIdx = settings.themeIdx;
 
         if (b != null) {
             expr = b.getString("expr", "");
+            cursor = b.getInt("cursor", expr.length());
+            editing = b.getBoolean("editing", false);
             fresh = b.getBoolean("fresh", false);
             expanded = b.getBoolean("expanded", false);
             degMode = b.getBoolean("degMode", true);
-            themeIdx = b.getInt("themeIdx", themeIdx);
             lastHistoryLine = b.getString("hist", "");
-            ArrayList<String> savedHist = b.getStringArrayList("sessionHistory");
-            if (savedHist != null) {
-                sessionHistory.clear();
-                sessionHistory.addAll(savedHist);
-            }
         }
 
         buildUi();
@@ -289,23 +274,6 @@ public class CalcActivity extends Activity {
         degLp.rightMargin = dp(6);
         header.addView(degBtn, degLp);
 
-        // Theme Cycle Pill
-        themeBtn = makePillButton(THEME_NAMES[themeIdx], t, false);
-        themeBtn.setContentDescription("switch color theme");
-        themeBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                themeIdx = (themeIdx + 1) % THEMES.length;
-                persistTheme();
-                buildUi();
-                refreshAll();
-            }
-        });
-        LinearLayout.LayoutParams themeLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
-        if (!isLandscape) themeLp.rightMargin = dp(6);
-        header.addView(themeBtn, themeLp);
-
         // Scientific Expand/Collapse Pill (Portrait only; Landscape has full deck built in)
         toggleBtn = makePillButton(expanded ? "BASIC" : "SCI", t, expanded);
         toggleBtn.setContentDescription(expanded ? "show basic keys" : "show scientific keys");
@@ -325,37 +293,27 @@ public class CalcActivity extends Activity {
         header.addView(toggleBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)));
 
+        // Settings (themes, scientific packs, converters, currency, history, widgets)
+        Button settingsBtn = makeGearButton(t);
+        LinearLayout.LayoutParams gearLp = new LinearLayout.LayoutParams(dp(40), dp(28));
+        gearLp.leftMargin = dp(6);
+        header.addView(settingsBtn, gearLp);
+
         LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         headerLp.bottomMargin = dp(compactHeight ? 4 : 8);
         rootLayout.addView(header, headerLp);
 
-        // 2. Recessed Display Well (History Chips + Main Readout + Live Preview)
+        // 2. Recessed Display Well (Main Readout + Live Preview)
         displayWell = new LinearLayout(this);
         displayWell.setOrientation(LinearLayout.VERTICAL);
+        displayWell.setGravity(Gravity.END);
         displayWell.setSaveEnabled(false);
         displayWell.setBackground(new DisplayWellDrawable(t[T_WELL], t[T_HAIRLINE], dp(22)));
         int wellPadH = dp(18);
         int wellPadV = dp(compactHeight ? 8 : 14);
         displayWell.setPadding(wellPadH, wellPadV, wellPadH, wellPadV);
-
-        // Session History Strip (top of display well)
-        historyScroll = new HorizontalScrollView(this);
-        historyScroll.setSaveEnabled(false);
-        historyScroll.setHorizontalScrollBarEnabled(false);
-        historyStrip = new LinearLayout(this);
-        historyStrip.setOrientation(LinearLayout.HORIZONTAL);
-        historyStrip.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        historyStrip.setSaveEnabled(false);
-        historyScroll.addView(historyStrip, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams hsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        hsLp.bottomMargin = dp(4);
-        displayWell.addView(historyScroll, hsLp);
 
         // Spacer pushes numbers to the bottom-right thumb zone
         View wellSpacer = new View(this);
@@ -391,10 +349,10 @@ public class CalcActivity extends Activity {
         disp.setSingleLine(true);
         disp.setEllipsize(TextUtils.TruncateAt.START);
         displayWell.addView(disp, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        attachDisplayGestures(displayWell);
+        attachDisplayGestures(disp);
 
         // 3. Proportional Flex Keypad Container
         keypadContainer = new LinearLayout(this);
@@ -449,12 +407,44 @@ public class CalcActivity extends Activity {
         b.setTextColor(tx);
     }
 
-    // Swipe horizontally across the display to backspace; tap/long-press to copy value.
+    private Button makeGearButton(final int[] t) {
+        final int iconPx = dp(17);
+        final GearIcon icon = new GearIcon(t[T_SCI_TX], iconPx);
+        Button b = new Button(this) {
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                int cx = getWidth() / 2;
+                int cy = getHeight() / 2;
+                icon.setBounds(cx - iconPx / 2, cy - iconPx / 2, cx + iconPx / 2, cy + iconPx / 2);
+                icon.draw(canvas);
+            }
+        };
+        b.setSaveEnabled(false);
+        b.setAllCaps(false);
+        b.setText("");
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setPadding(0, 0, 0, 0);
+        b.setBackground(keyBackground(t[T_WELL], t[T_HAIRLINE], RIPPLE_LIGHT, 14, false));
+        b.setContentDescription("open settings");
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                openSettings();
+            }
+        });
+        return b;
+    }
+
+    // On the readout: swipe to backspace, tap to place the caret, long-press to copy.
     private void attachDisplayGestures(View target) {
         final int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        final int longPressMs = ViewConfiguration.getLongPressTimeout();
         target.setOnTouchListener(new View.OnTouchListener() {
             float startX, startY;
             boolean swiped;
+            long downAt;
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
@@ -463,6 +453,7 @@ public class CalcActivity extends Activity {
                         startX = e.getX();
                         startY = e.getY();
                         swiped = false;
+                        downAt = System.currentTimeMillis();
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         if (!swiped && Math.abs(e.getX() - startX) > touchSlop * 2.2f
@@ -475,13 +466,40 @@ public class CalcActivity extends Activity {
                     case MotionEvent.ACTION_UP:
                         if (!swiped && Math.abs(e.getX() - startX) < touchSlop
                                 && Math.abs(e.getY() - startY) < touchSlop) {
-                            copyCurrentDisplay(v);
+                            if (System.currentTimeMillis() - downAt >= longPressMs) {
+                                copyCurrentDisplay(v);
+                            } else {
+                                placeCursor(e.getX(), e.getY(), v);
+                            }
                         }
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
                         return true;
                 }
                 return false;
             }
         });
+    }
+
+    private void placeCursor(float x, float y, View v) {
+        Layout layout = disp.getLayout();
+        if (layout == null || lastRawMap == null) return;
+        int line = layout.getLineForVertical((int) Math.max(0, y));
+        int off = layout.getOffsetForHorizontal(line, x);
+        if (off < 0) off = 0;
+        // Ellipsized text is shorter than the styled text; offsets count from its end.
+        CharSequence laidOut = layout.getText();
+        int fullLen = lastRawMap.length - 1;
+        int laidOutLen = laidOut == null ? fullLen : laidOut.length();
+        int mapped = off + Math.max(0, fullLen - laidOutLen);
+        if (mapped >= lastRawMap.length) mapped = lastRawMap.length - 1;
+        cursor = lastRawMap[mapped];
+        if (cursor < 0) cursor = 0;
+        if (cursor > expr.length()) cursor = expr.length();
+        editing = true;
+        fresh = false;
+        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        show();
     }
 
     private void copyCurrentDisplay(View v) {
@@ -513,15 +531,94 @@ public class CalcActivity extends Activity {
             }
         } else {
             if (expanded) {
-                for (String[] sciRow : PORTRAIT_SCI_ROWS) {
-                    addFlexRow(sciRow, false, true);
-                }
+                addSciDrawer();
             }
             for (String[] basicRow : PORTRAIT_BASIC_ROWS) {
                 addFlexRow(basicRow, false, false);
             }
         }
         refreshEqState();
+    }
+
+    // Scientific drawer: every key from the enabled packs, scrollable, 4 per row.
+    private void addSciDrawer() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setSaveEnabled(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setSaveEnabled(false);
+
+        ArrayList<String> keys = enabledSciKeys();
+        if (keys.isEmpty()) {
+            TextView hint = new TextView(this);
+            hint.setText("No scientific keys enabled.\nTurn them on in Settings.");
+            hint.setTextColor(THEMES[themeIdx][T_MUTED]);
+            hint.setTextSize(12);
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(dp(8), dp(8), dp(8), dp(8));
+            grid.addView(hint);
+        } else {
+            for (int i = 0; i < keys.size(); i += 4) {
+                String[] rowKeys = new String[Math.min(4, keys.size() - i)];
+                for (int j = 0; j < rowKeys.length; j++) rowKeys[j] = keys.get(i + j);
+                addSciRow(grid, rowKeys);
+            }
+        }
+        scroll.addView(grid);
+        keypadContainer.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.15f));
+    }
+
+    private void addSciRow(LinearLayout parent, String[] keys) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setSaveEnabled(false);
+        parent.addView(row, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
+        int margin = dp(3);
+        for (String k : keys) {
+            Button btn = createKeyButton(k, false, true);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+            lp.setMargins(margin, margin, margin, margin);
+            row.addView(btn, lp);
+        }
+        for (int i = keys.length; i < 4; i++) {
+            View filler = new View(this);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+            lp.setMargins(margin, margin, margin, margin);
+            row.addView(filler, lp);
+        }
+    }
+
+    private ArrayList<String> enabledSciKeys() {
+        ArrayList<String> keys = new ArrayList<String>();
+        int p = settings.sciPacks;
+        if ((p & CaluSettings.PACK_TRIG) != 0) {
+            keys.add("sin"); keys.add("cos"); keys.add("tan");
+        }
+        if ((p & CaluSettings.PACK_INVERSE) != 0) {
+            keys.add("asin"); keys.add("acos"); keys.add("atan");
+        }
+        if ((p & CaluSettings.PACK_HYPER) != 0) {
+            keys.add("sinh"); keys.add("cosh"); keys.add("tanh");
+        }
+        if ((p & CaluSettings.PACK_LOGS) != 0) {
+            keys.add("ln"); keys.add("log"); keys.add("exp");
+        }
+        if ((p & CaluSettings.PACK_POWERS) != 0) {
+            keys.add(SQRT_LABEL); keys.add("^"); keys.add(SQ_LABEL);
+            keys.add(CUBE_LABEL); keys.add(NROOT_LABEL); keys.add(INV_LABEL);
+        }
+        if ((p & CaluSettings.PACK_CONST) != 0) {
+            keys.add(PI_LABEL); keys.add("e");
+        }
+        if ((p & CaluSettings.PACK_MISC) != 0) {
+            keys.add("%"); keys.add("!"); keys.add("abs");
+        }
+        return keys;
     }
 
     private void addFlexRow(String[] keys, boolean isLandscape, boolean isSciRow) {
@@ -659,7 +756,12 @@ public class CalcActivity extends Activity {
     private static boolean isSciKey(String k) {
         return k.equals("%") || k.equals("^") || k.equals(SQRT_LABEL)
                 || k.equals("sin") || k.equals("cos") || k.equals("tan")
-                || k.equals("ln") || k.equals(PI_LABEL) || k.equals("!") || k.equals("e");
+                || k.equals("asin") || k.equals("acos") || k.equals("atan")
+                || k.equals("sinh") || k.equals("cosh") || k.equals("tanh")
+                || k.equals("ln") || k.equals("log") || k.equals("exp")
+                || k.equals("abs") || k.equals(PI_LABEL) || k.equals("!")
+                || k.equals("e") || k.equals(SQ_LABEL) || k.equals(CUBE_LABEL)
+                || k.equals(INV_LABEL) || k.equals(NROOT_LABEL);
     }
 
     private static String sciContentDescription(String k) {
@@ -669,6 +771,16 @@ public class CalcActivity extends Activity {
         if (k.equals(PI_LABEL)) return "pi";
         if (k.equals("!")) return "factorial";
         if (k.equals("ln")) return "natural logarithm";
+        if (k.equals("log")) return "base 10 logarithm";
+        if (k.equals("exp")) return "e to the power";
+        if (k.equals("abs")) return "absolute value";
+        if (k.equals(SQ_LABEL)) return "square";
+        if (k.equals(CUBE_LABEL)) return "cube";
+        if (k.equals(INV_LABEL)) return "reciprocal";
+        if (k.equals(NROOT_LABEL)) return "nth root";
+        if (k.equals("asin")) return "inverse sine";
+        if (k.equals("acos")) return "inverse cosine";
+        if (k.equals("atan")) return "inverse tangent";
         return k;
     }
 
@@ -706,65 +818,740 @@ public class CalcActivity extends Activity {
         }
     }
 
-    private void rebuildHistoryStrip() {
-        if (historyStrip == null) return;
-        historyStrip.removeAllViews();
-        final int[] t = THEMES[themeIdx];
-        if (sessionHistory.isEmpty()) {
-            historyScroll.setVisibility(View.GONE);
+    // ------------------------------------------------------------------
+    // Settings hub (themes, scientific, converters, currency, history, widgets)
+    // ------------------------------------------------------------------
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The widget can append to history while we are in the background.
+        if (settings != null) {
+            CaluSettings latest = CaluSettings.load(this);
+            settings.history.clear();
+            settings.history.addAll(latest.history);
+        }
+    }
+
+    private void openSettings() {
+        if (isFinishing() || isDestroyed()) return;
+        settingsOpen = true;
+        themeIdx = settings.themeIdx;
+        setContentView(buildSettingsView());
+    }
+
+    private void closeSettings() {
+        settingsOpen = false;
+        buildUi();
+        refreshAll();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (settingsOpen) {
+            closeSettings();
             return;
         }
-        historyScroll.setVisibility(View.VISIBLE);
-        for (int i = 0; i < sessionHistory.size(); i++) {
-            final String item = sessionHistory.get(i);
-            final int eqIdx = item.lastIndexOf('=');
-            if (eqIdx <= 0) continue;
-            final String lhsRaw = item.substring(0, eqIdx);
-            final String rhsVal = item.substring(eqIdx + 1);
+        super.onBackPressed();
+    }
 
-            TextView chip = new TextView(this);
-            chip.setSaveEnabled(false);
-            chip.setSingleLine(true);
-            chip.setText(prettifyPlain(lhsRaw) + " = " + formatNumberWithCommas(rhsVal));
-            chip.setTextColor(t[T_MUTED]);
-            chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            chip.setTextSize(11);
-            chip.setPadding(dp(10), dp(4), dp(10), dp(4));
-            chip.setBackground(keyBackground(t[T_BG_TOP], t[T_HAIRLINE], RIPPLE_LIGHT, 12, false));
+    private View buildSettingsView() {
+        final int[] t = THEMES[settings.themeIdx];
+        themeIdx = settings.themeIdx;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setSaveEnabled(false);
+        root.setPadding(dp(16), dp(10), dp(16), dp(6));
+        root.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{ t[T_BG_TOP], t[T_BG_BOT] }));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setSaveEnabled(false);
+
+        Button back = makePillButton("\u2039", t, false);
+        back.setTextSize(20);
+        back.setContentDescription("back to calculator");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeSettings(); }
+        });
+        header.addView(back, new LinearLayout.LayoutParams(dp(44), dp(32)));
+
+        TextView title = new TextView(this);
+        title.setText("SETTINGS");
+        title.setTextColor(t[T_TEXT]);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setTextSize(14);
+        title.setLetterSpacing(0.22f);
+        title.setPadding(dp(10), 0, 0, 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, WC, 1f));
+
+        Button done = makePillButton("DONE", t, true);
+        done.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeSettings(); }
+        });
+        header.addView(done, new LinearLayout.LayoutParams(WC, dp(32)));
+
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(MP, WC);
+        headerLp.bottomMargin = dp(8);
+        root.addView(header, headerLp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setSaveEnabled(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setSaveEnabled(false);
+        content.setPadding(0, 0, 0, dp(24));
+        scroll.addView(content);
+        root.addView(scroll, new LinearLayout.LayoutParams(MP, 0, 1f));
+
+        addAppearanceSection(content, t);
+        addScientificSection(content, t);
+        addConvertersSection(content, t);
+        addCurrencySection(content, t);
+        addHistorySection(content, t);
+        addWidgetsSection(content, t);
+        return root;
+    }
+
+    private TextView sectionTitle(String text, int[] t) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(t[T_MUTED]);
+        tv.setTextSize(10.5f);
+        tv.setLetterSpacing(0.18f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setPadding(dp(4), dp(16), 0, dp(6));
+        return tv;
+    }
+
+    private LinearLayout card(int[] t) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setSaveEnabled(false);
+        c.setPadding(dp(14), dp(10), dp(14), dp(10));
+        c.setBackground(new DisplayWellDrawable(t[T_WELL], t[T_HAIRLINE], dp(18)));
+        return c;
+    }
+
+    private TextView label(String text, int[] t) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(t[T_TEXT]);
+        tv.setTextSize(13);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return tv;
+    }
+
+    private TextView body(String text, int[] t) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(t[T_MUTED]);
+        tv.setTextSize(11.5f);
+        tv.setLineSpacing(0, 1.15f);
+        tv.setPadding(0, dp(2), 0, dp(4));
+        return tv;
+    }
+
+    private View divider(int[] t) {
+        View v = new View(this);
+        v.setBackgroundColor(t[T_HAIRLINE]);
+        v.setLayoutParams(new LinearLayout.LayoutParams(MP, Math.max(1, dp(1))));
+        return v;
+    }
+
+    private void addAppearanceSection(LinearLayout content, final int[] t) {
+        content.addView(sectionTitle("APPEARANCE", t));
+        LinearLayout card = card(t);
+        TextView head = label("THEME", t);
+        head.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        head.setLetterSpacing(0.08f);
+        card.addView(head);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(8), 0, 0);
+        for (int i = 0; i < THEMES.length; i++) {
+            final int idx = i;
+            final int[] th = THEMES[i];
+            boolean selected = settings.themeIdx == i;
+
+            LinearLayout swatch = new LinearLayout(this);
+            swatch.setOrientation(LinearLayout.VERTICAL);
+            swatch.setGravity(Gravity.CENTER);
+            swatch.setPadding(dp(6), dp(10), dp(6), dp(10));
+            swatch.setBackground(new KeycapDrawable(th[T_BG_TOP],
+                    selected ? th[T_OP] : th[T_HAIRLINE], dp(12),
+                    selected ? dp(2) : dp(1), selected));
+
+            TextView name = new TextView(this);
+            name.setText(THEME_NAMES[i]);
+            name.setTextColor(th[T_TEXT]);
+            name.setTextSize(9.5f);
+            name.setLetterSpacing(0.08f);
+            name.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            name.setGravity(Gravity.CENTER);
+            swatch.addView(name);
+
+            LinearLayout dots = new LinearLayout(this);
+            dots.setOrientation(LinearLayout.HORIZONTAL);
+            dots.setGravity(Gravity.CENTER);
+            dots.setPadding(0, dp(7), 0, 0);
+            int[] dotColors = { th[T_OP], th[T_EQ], th[T_SURF] };
+            for (int c : dotColors) {
+                View dot = new View(this);
+                GradientDrawable g = new GradientDrawable();
+                g.setShape(GradientDrawable.OVAL);
+                g.setColor(c);
+                g.setStroke(dp(1), th[T_HAIRLINE]);
+                dot.setBackground(g);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(11), dp(11));
+                dlp.leftMargin = dp(2);
+                dlp.rightMargin = dp(2);
+                dots.addView(dot, dlp);
+            }
+            swatch.addView(dots);
+
+            swatch.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (settings.themeIdx == idx) return;
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    settings.themeIdx = idx;
+                    settings.save(CalcActivity.this);
+                    openSettings();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WC, 1f);
+            lp.leftMargin = dp(3);
+            lp.rightMargin = dp(3);
+            row.addView(swatch, lp);
+        }
+        card.addView(row);
+        content.addView(card);
+    }
+
+    private void addScientificSection(LinearLayout content, final int[] t) {
+        content.addView(sectionTitle("SCIENTIFIC", t));
+        LinearLayout card = card(t);
+
+        TextView degRad = body("DEG vs RAD: DEG measures angles in degrees (a full turn is 360\u00B0). "
+                + "RAD measures radians (a full turn is 2\u03C0 \u2248 6.283). sin(90) = 1 in DEG, "
+                + "but sin(90) \u2248 0.894 in RAD. The DEG/RAD pill on the calculator switches this.", t);
+        card.addView(degRad);
+        card.addView(divider(t));
+
+        for (int i = 0; i < CaluSettings.PACK_BITS.length; i++) {
+            final int bit = CaluSettings.PACK_BITS[i];
+            Switch sw = new Switch(this);
+            sw.setText(CaluSettings.PACK_NAMES[i]);
+            sw.setTextColor(t[T_TEXT]);
+            sw.setTextSize(12.5f);
+            sw.setChecked((settings.sciPacks & bit) != 0);
+            sw.setPadding(0, dp(4), 0, dp(4));
+            sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    if (isChecked) settings.sciPacks |= bit;
+                    else settings.sciPacks &= ~bit;
+                    settings.save(CalcActivity.this);
+                }
+            });
+            card.addView(sw);
+        }
+        content.addView(card);
+    }
+
+    private void addConvertersSection(LinearLayout content, final int[] t) {
+        content.addView(sectionTitle("CONVERTERS", t));
+        LinearLayout card = card(t);
+
+        final String[] category = { "LENGTH" };
+        final Spinner[] fromSp = new Spinner[1];
+        final Spinner[] toSp = new Spinner[1];
+        final TextView[] result = new TextView[1];
+        final EditText[] value = new EditText[1];
+        final Runnable[] update = new Runnable[1];
+        final boolean[] persist = { false };
+
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.setSaveEnabled(false);
+        final LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setSaveEnabled(false);
+        chipScroll.addView(chips);
+        card.addView(chipScroll);
+
+        for (final String cat : Converters.CATEGORIES) {
+            final Button chip = makePillButton(cat, t, cat.equals(category[0]));
+            chip.setTextSize(9.5f);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                    if (fresh || expr.isEmpty()) {
-                        expr = rhsVal;
-                        fresh = false;
-                    } else {
-                        maybeImplicitStar();
-                        if (expr.length() + rhsVal.length() <= 60) expr += rhsVal;
+                    category[0] = cat;
+                    for (int i = 0; i < chips.getChildCount(); i++) {
+                        Button cb = (Button) chips.getChildAt(i);
+                        stylePillButton(cb, t, cb.getText().toString().equals(cat));
                     }
-                    show();
+                    String[] units = Converters.unitsFor(cat);
+                    fromSp[0].setAdapter(tintedAdapter(units, t));
+                    toSp[0].setAdapter(tintedAdapter(units, t));
+                    toSp[0].setSelection(Math.min(1, units.length - 1));
+                    update[0].run();
                 }
             });
-            chip.setOnLongClickListener(new View.OnLongClickListener() {
-                @Override public boolean onLongClick(View v) {
-                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                    expr = lhsRaw;
-                    fresh = false;
-                    show();
-                    flashStatus("RECALLED");
-                    return true;
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.leftMargin = dp(6);
-            historyStrip.addView(chip, lp);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WC, dp(30));
+            lp.rightMargin = dp(6);
+            lp.topMargin = dp(8);
+            chips.addView(chip, lp);
         }
-        historyScroll.post(new Runnable() {
+
+        value[0] = numberField("1", t);
+        fromSp[0] = makeSpinner(Converters.unitsFor(category[0]), t);
+        toSp[0] = makeSpinner(Converters.unitsFor(category[0]), t);
+        toSp[0].setSelection(1);
+
+        result[0] = new TextView(this);
+        result[0].setTextColor(t[T_TEXT]);
+        result[0].setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        result[0].setTextSize(22);
+        result[0].setGravity(Gravity.END);
+        result[0].setSingleLine(true);
+        result[0].setEllipsize(TextUtils.TruncateAt.START);
+        result[0].setPadding(0, dp(8), dp(8), 0);
+
+        update[0] = new Runnable() {
             @Override public void run() {
-                historyScroll.fullScroll(View.FOCUS_RIGHT);
+                if (fromSp[0].getSelectedItem() == null || toSp[0].getSelectedItem() == null) return;
+                String f = fromSp[0].getSelectedItem().toString();
+                String to = toSp[0].getSelectedItem().toString();
+                double v;
+                try {
+                    v = Double.parseDouble(value[0].getText().toString());
+                } catch (Exception e) {
+                    result[0].setText("= \u2013");
+                    return;
+                }
+                double r = Converters.convert(category[0], f, to, v);
+                String shown = Converters.formatNumber(r);
+                result[0].setText("= " + shown + " " + to);
+                if (persist[0]) {
+                    setLastConversion(Converters.formatNumber(v) + " " + f + " = " + shown + " " + to);
+                }
+            }
+        };
+
+        value[0].addTextChangedListener(persistingWatcher(persist, update[0]));
+        AdapterView.OnItemSelectedListener sel = new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view,
+                    int position, long id) {
+                update[0].run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        };
+        fromSp[0].setOnItemSelectedListener(sel);
+        toSp[0].setOnItemSelectedListener(sel);
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        row1.addView(value[0], new LinearLayout.LayoutParams(0, dp(46), 1f));
+        row1.addView(fromSp[0], new LinearLayout.LayoutParams(0, dp(46), 1f));
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        row2.addView(result[0], new LinearLayout.LayoutParams(0, dp(46), 1f));
+        row2.addView(toSp[0], new LinearLayout.LayoutParams(0, dp(46), 1f));
+
+        card.addView(row1);
+        card.addView(row2);
+
+        Button swap = makePillButton("\u21C4 SWAP", t, false);
+        swap.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                int a = fromSp[0].getSelectedItemPosition();
+                int b = toSp[0].getSelectedItemPosition();
+                fromSp[0].setSelection(b);
+                toSp[0].setSelection(a);
             }
         });
+        card.addView(swap, new LinearLayout.LayoutParams(WC, dp(30)));
+
+        content.addView(card);
+        update[0].run();
+    }
+
+    private void addCurrencySection(LinearLayout content, final int[] t) {
+        content.addView(sectionTitle("CURRENCY", t));
+        LinearLayout card = card(t);
+
+        card.addView(body("Rates move every day, so they are manual: pick a base and type "
+                + "today's rates. Everything stays on this device.", t));
+
+        LinearLayout baseRow = new LinearLayout(this);
+        baseRow.setOrientation(LinearLayout.HORIZONTAL);
+        baseRow.setGravity(Gravity.CENTER_VERTICAL);
+        baseRow.setPadding(0, dp(8), 0, dp(4));
+        TextView baseLabel = label("BASE", t);
+        baseRow.addView(baseLabel, new LinearLayout.LayoutParams(0, WC, 1f));
+        final Spinner baseSp = makeSpinner(CaluSettings.CURRENCIES, t);
+        baseSp.setSelection(indexOf(CaluSettings.CURRENCIES, settings.baseCurrency));
+        baseSp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                String chosen = CaluSettings.CURRENCIES[pos];
+                if (!chosen.equals(settings.baseCurrency)) {
+                    settings.baseCurrency = chosen;
+                    settings.save(CalcActivity.this);
+                    baseSp.post(new Runnable() {
+                        @Override public void run() { openSettings(); }
+                    });
+                }
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+        baseRow.addView(baseSp, new LinearLayout.LayoutParams(0, dp(44), 1.3f));
+        card.addView(baseRow);
+
+        final double baseRate = settings.usdRates.get(settings.baseCurrency);
+        for (final String code : CaluSettings.CURRENCIES) {
+            if (code.equals(settings.baseCurrency)) continue;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(2), 0, dp(2));
+            TextView codeView = label(code, t);
+            codeView.setTextSize(12);
+            row.addView(codeView, new LinearLayout.LayoutParams(0, WC, 0.4f));
+            EditText rate = numberField(Converters.plainNumber(
+                    settings.usdRates.get(code) / baseRate), t);
+            rate.setTextSize(13);
+            rate.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                @Override public void afterTextChanged(Editable s) {
+                    try {
+                        double v = Double.parseDouble(s.toString());
+                        if (v > 0 && !Double.isInfinite(v)) {
+                            settings.usdRates.put(code,
+                                    v * settings.usdRates.get(settings.baseCurrency));
+                            settings.save(CalcActivity.this);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            row.addView(rate, new LinearLayout.LayoutParams(0, dp(38), 1f));
+            card.addView(row);
+        }
+
+        card.addView(divider(t));
+        TextView convTitle = label("CONVERT", t);
+        convTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        convTitle.setLetterSpacing(0.08f);
+        convTitle.setPadding(0, dp(8), 0, dp(4));
+        card.addView(convTitle);
+
+        final EditText amount = numberField("100", t);
+        final Spinner from = makeSpinner(CaluSettings.CURRENCIES, t);
+        final Spinner to = makeSpinner(CaluSettings.CURRENCIES, t);
+        final boolean[] persist = { false };
+        from.setSelection(indexOf(CaluSettings.CURRENCIES, "USD"));
+        to.setSelection(indexOf(CaluSettings.CURRENCIES, "EUR"));
+        final TextView out = new TextView(this);
+        out.setTextColor(t[T_TEXT]);
+        out.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        out.setTextSize(22);
+        out.setGravity(Gravity.END);
+        out.setSingleLine(true);
+        out.setEllipsize(TextUtils.TruncateAt.START);
+        out.setPadding(0, dp(8), dp(8), 0);
+
+        final Runnable update = new Runnable() {
+            @Override public void run() {
+                String f = (String) from.getSelectedItem();
+                String tt = (String) to.getSelectedItem();
+                if (f == null || tt == null) return;
+                double v;
+                try {
+                    v = Double.parseDouble(amount.getText().toString());
+                } catch (Exception e) {
+                    out.setText("= \u2013");
+                    return;
+                }
+                double r = Converters.convertCurrency(v,
+                        settings.usdRates.get(f), settings.usdRates.get(tt));
+                String shown = Converters.formatNumber(r);
+                out.setText("= " + shown + " " + tt);
+                if (persist[0]) {
+                    setLastConversion(Converters.formatNumber(v) + " " + f + " = " + shown + " " + tt);
+                }
+            }
+        };
+        amount.addTextChangedListener(persistingWatcher(persist, update));
+        AdapterView.OnItemSelectedListener sel = new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                update.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        };
+        from.setOnItemSelectedListener(sel);
+        to.setOnItemSelectedListener(sel);
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+        row1.addView(amount, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        row1.addView(from, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        row2.addView(out, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        row2.addView(to, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        card.addView(row1);
+        card.addView(row2);
+
+        content.addView(card);
+        update.run();
+    }
+
+    private void addHistorySection(LinearLayout content, final int[] t) {
+        content.addView(sectionTitle("HISTORY", t));
+        LinearLayout card = card(t);
+
+        LinearLayout limitRow = new LinearLayout(this);
+        limitRow.setOrientation(LinearLayout.HORIZONTAL);
+        limitRow.setGravity(Gravity.CENTER_VERTICAL);
+        limitRow.setPadding(0, 0, 0, dp(6));
+        TextView limitLabel = label("MAX ENTRIES", t);
+        limitLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        limitLabel.setLetterSpacing(0.06f);
+        limitRow.addView(limitLabel, new LinearLayout.LayoutParams(0, WC, 1f));
+
+        Button minus = makePillButton("\u2212", t, false);
+        minus.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                settings.setHistoryLimit(settings.historyLimit - 10);
+                settings.save(CalcActivity.this);
+                HistoryWidgetProvider.refreshAll(CalcActivity.this);
+                openSettings();
+            }
+        });
+        limitRow.addView(minus, new LinearLayout.LayoutParams(dp(36), dp(28)));
+
+        TextView limitValue = label(String.valueOf(settings.historyLimit), t);
+        limitValue.setGravity(Gravity.CENTER);
+        limitValue.setPadding(dp(8), 0, dp(8), 0);
+        limitRow.addView(limitValue, new LinearLayout.LayoutParams(WC, WC));
+
+        Button plus = makePillButton("+", t, false);
+        plus.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                settings.setHistoryLimit(settings.historyLimit + 10);
+                settings.save(CalcActivity.this);
+                HistoryWidgetProvider.refreshAll(CalcActivity.this);
+                openSettings();
+            }
+        });
+        limitRow.addView(plus, new LinearLayout.LayoutParams(dp(36), dp(28)));
+        card.addView(limitRow);
+
+        if (settings.history.isEmpty()) {
+            card.addView(body("No calculations yet.", t));
+        } else {
+            card.addView(divider(t));
+            for (int i = settings.history.size() - 1; i >= 0; i--) {
+                final String item = settings.history.get(i);
+                final int eq = item.lastIndexOf('=');
+                if (eq <= 0) continue;
+                TextView row = new TextView(this);
+                row.setText(prettifyPlain(item.substring(0, eq)) + " = "
+                        + formatNumberWithCommas(item.substring(eq + 1)));
+                row.setTextColor(t[T_TEXT]);
+                row.setTextSize(14);
+                row.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+                row.setPadding(dp(4), dp(9), dp(4), dp(9));
+                row.setSingleLine(true);
+                row.setEllipsize(TextUtils.TruncateAt.START);
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                        expr = item.substring(0, eq);
+                        cursor = expr.length();
+                        fresh = false;
+                        closeSettings();
+                    }
+                });
+                card.addView(row);
+                if (i > 0) card.addView(divider(t));
+            }
+        }
+
+        Button clear = makePillButton("CLEAR HISTORY", t, false);
+        clear.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                settings.clearHistory();
+                settings.save(CalcActivity.this);
+                HistoryWidgetProvider.refreshAll(CalcActivity.this);
+                openSettings();
+            }
+        });
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(WC, dp(30));
+        clearLp.topMargin = dp(6);
+        card.addView(clear, clearLp);
+
+        content.addView(card);
+    }
+
+    private void addWidgetsSection(LinearLayout content, final int[] t) {
+        content.addView(sectionTitle("WIDGETS", t));
+        LinearLayout card = card(t);
+        card.addView(body("Home-screen widgets - pin one from here. Each card previews "
+                + "what the widget shows.", t));
+
+        String lastHist = settings.history.isEmpty() ? "No history yet"
+                : prettifyPlain(settings.history.get(settings.history.size() - 1));
+        addWidgetPreview(card, t, "CALCULATOR", "7  8  9  \u00F7\n4  5  6  \u00D7\n1  2  3  \u2212\n0  .  =  +",
+                CalcWidgetProvider.class);
+        addWidgetPreview(card, t, "HISTORY", lastHist, HistoryWidgetProvider.class);
+        addWidgetPreview(card, t, "CONVERTER",
+                settings.lastConversion.isEmpty() ? "1 L = 1000 mL" : settings.lastConversion,
+                ConverterWidgetProvider.class);
+
+        content.addView(card);
+    }
+
+    private void addWidgetPreview(LinearLayout parent, int[] t, String title,
+            String preview, final Class<?> provider) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(10), dp(10), dp(10), dp(10));
+        box.setBackground(new KeycapDrawable(t[T_BG_TOP], t[T_HAIRLINE], dp(12), dp(1), false));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = label(title, t);
+        name.setTextSize(11);
+        name.setLetterSpacing(0.12f);
+        head.addView(name, new LinearLayout.LayoutParams(0, WC, 1f));
+        Button pin = makePillButton("PIN", t, true);
+        pin.setTextSize(9.5f);
+        pin.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pinWidget(provider); }
+        });
+        head.addView(pin, new LinearLayout.LayoutParams(WC, dp(26)));
+        box.addView(head);
+
+        TextView prev = new TextView(this);
+        prev.setText(preview);
+        prev.setTextColor(t[T_MUTED]);
+        prev.setTextSize(11);
+        prev.setPadding(dp(2), dp(6), dp(2), 0);
+        prev.setMaxLines(4);
+        prev.setEllipsize(TextUtils.TruncateAt.END);
+        box.addView(prev);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MP, WC);
+        lp.topMargin = dp(8);
+        parent.addView(box, lp);
+    }
+
+    private void pinWidget(Class<?> provider) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            AppWidgetManager mgr = (AppWidgetManager) getSystemService(Context.APPWIDGET_SERVICE);
+            ComponentName cn = new ComponentName(this, provider);
+            if (mgr != null && mgr.isRequestPinAppWidgetSupported()) {
+                mgr.requestPinAppWidget(cn, null, null);
+                return;
+            }
+        }
+        Toast.makeText(this, "Long-press your home screen and pick a Calu widget.",
+                Toast.LENGTH_LONG).show();
+    }
+
+    private EditText numberField(String value, int[] t) {
+        EditText e = new EditText(this);
+        e.setSaveEnabled(false);
+        e.setText(value);
+        e.setTextColor(t[T_TEXT]);
+        e.setTextSize(16);
+        e.setHintTextColor(t[T_MUTED]);
+        e.setBackground(keyBackground(t[T_SURF], t[T_STROKE], RIPPLE_LIGHT, 12, false));
+        e.setPadding(dp(12), dp(6), dp(12), dp(6));
+        e.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        e.setSingleLine(true);
+        return e;
+    }
+
+    private Spinner makeSpinner(String[] items, int[] t) {
+        Spinner sp = new Spinner(this);
+        sp.setSaveEnabled(false);
+        sp.setAdapter(tintedAdapter(items, t));
+        sp.setBackgroundTintList(ColorStateList.valueOf(t[T_SCI_TX]));
+        sp.setPadding(dp(6), 0, dp(6), 0);
+        return sp;
+    }
+
+    private ArrayAdapter<String> tintedAdapter(String[] items, final int[] t) {
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(
+                this, android.R.layout.simple_spinner_item, items) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                tv.setTextColor(t[T_TEXT]);
+                tv.setTextSize(12);
+                tv.setSingleLine(true);
+                return tv;
+            }
+            @Override public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
+                tv.setTextColor(t[T_TEXT]);
+                tv.setTextSize(14);
+                tv.setBackgroundColor(t[T_WELL]);
+                tv.setPadding(dp(12), dp(10), dp(12), dp(10));
+                return tv;
+            }
+        };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        return adapter;
+    }
+
+    // Runs the converter update and only mirrors the result to the widget while
+    // the user is actually editing (never on the initial bind).
+    private TextWatcher persistingWatcher(final boolean[] persist, final Runnable r) {
+        return new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                persist[0] = true;
+                r.run();
+                persist[0] = false;
+            }
+        };
+    }
+
+    private static int indexOf(String[] arr, String s) {
+        for (int i = 0; i < arr.length; i++) if (arr[i].equals(s)) return i;
+        return 0;
+    }
+
+    private void setLastConversion(String text) {
+        if (text.equals(settings.lastConversion)) return;
+        settings.lastConversion = text;
+        settings.save(this);
+        if (pendingWidgetRefresh != null) {
+            getWindow().getDecorView().removeCallbacks(pendingWidgetRefresh);
+        }
+        pendingWidgetRefresh = new Runnable() {
+            @Override public void run() {
+                ConverterWidgetProvider.refreshAll(CalcActivity.this);
+            }
+        };
+        getWindow().getDecorView().postDelayed(pendingWidgetRefresh, 700);
     }
 
     private int dp(int v) {
@@ -775,18 +1562,22 @@ public class CalcActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("expr", expr);
+        out.putInt("cursor", cursor);
+        out.putBoolean("editing", editing);
         out.putBoolean("fresh", fresh);
         out.putBoolean("expanded", expanded);
         out.putBoolean("degMode", degMode);
-        out.putInt("themeIdx", themeIdx);
         out.putString("hist", lastHistoryLine);
-        out.putStringArrayList("sessionHistory", sessionHistory);
     }
 
     private String sym(String k) {
         if (k.equals(BKSP_LABEL)) return "BKSP";
         if (k.equals(SQRT_LABEL)) return "SQRT";
         if (k.equals(PI_LABEL)) return "PI";
+        if (k.equals(SQ_LABEL)) return "^2";
+        if (k.equals(CUBE_LABEL)) return "^3";
+        if (k.equals(INV_LABEL)) return "^-1";
+        if (k.equals(NROOT_LABEL)) return "^(1/";
         return k;
     }
 
@@ -795,17 +1586,24 @@ public class CalcActivity extends Activity {
         if (s.equals("BKSP")) {
             if (fresh) {
                 expr = "";
+                cursor = 0;
                 fresh = false;
-            } else if (!expr.isEmpty()) {
-                expr = stripLastToken(expr);
+            } else if (cursor > 0) {
+                String left = expr.substring(0, cursor);
+                String right = expr.substring(cursor);
+                left = stripLastToken(left);
+                expr = left + right;
+                cursor = left.length();
             }
             show();
             return;
         }
         if (k.equals("C")) {
             expr = "";
+            cursor = 0;
             lastHistoryLine = "";
             fresh = false;
+            editing = false;
             show();
             return;
         }
@@ -823,21 +1621,30 @@ public class CalcActivity extends Activity {
             }
             final int[] t = THEMES[themeIdx];
             lastHistoryLine = prettifyPlain(evalTarget) + " =";
-            exprView.setText(lastHistoryLine);
-            fitHistory(lastHistoryLine);
             if (!error) {
                 recordSessionHistory(evalTarget + "=" + res);
-                disp.setText(formatNumberWithCommas(res));
+                expr = res;
+                cursor = expr.length();
+                fresh = true;
+                editing = false;
+                show();
+                animateResult();
+                disp.announceForAccessibility(res);
             } else {
+                exprView.setText(lastHistoryLine);
+                fitHistory(lastHistoryLine);
                 disp.setText("Error");
+                fitDisplay("Error");
+                disp.setTextColor(t[T_ERR]);
+                lastRawMap = null;
+                expr = "";
+                cursor = 0;
+                fresh = true;
+                editing = false;
+                refreshEqState();
+                animateResult();
+                disp.announceForAccessibility("Error");
             }
-            fitDisplay(disp.getText().toString());
-            disp.setTextColor(error ? t[T_ERR] : t[T_TEXT]);
-            expr = error ? "" : res;
-            fresh = true;
-            refreshEqState();
-            animateResult();
-            disp.announceForAccessibility(error ? "Error" : res);
             return;
         }
 
@@ -848,143 +1655,130 @@ public class CalcActivity extends Activity {
                     || s.equals("SQRT") || s.equals("PI") || k.equals("e")
                     || isFuncKey(k)) {
                 expr = "";
+                cursor = 0;
             }
             fresh = false;
         }
         if (expr.length() >= 60) return;
 
+        char before = cursor > 0 ? expr.charAt(cursor - 1) : '\0';
+        char after = cursor < expr.length() ? expr.charAt(cursor) : '\0';
+        boolean leftIsOpen = before == '(' || before == '\0'
+                || (cursor >= 4 && expr.substring(cursor - 4, cursor).equals("SQRT"));
+        boolean leftIsOp = leftIsOpen || "+-*/^".indexOf(before) >= 0;
+        boolean needsStar = before == ')' || before == '%' || before == '!'
+                || before == 'I' || before == 'e';
+        boolean valueNeedsStar = needsStar || isDigit(before);
+
         if (k.equals("00")) {
-            maybeImplicitStar();
-            if (expr.length() <= 58) { expr += "00"; show(); }
+            if (needsStar) insertAtCursor("*");
+            insertAtCursor("00");
             return;
         }
         if (isDigit(k)) {
-            maybeImplicitStar();
-            expr += k;
-            show();
+            if (needsStar) insertAtCursor("*");
+            insertAtCursor(k);
             return;
         }
         if (s.equals("PI") || k.equals("e")) {
-            String token = s.equals("PI") ? "PI" : "e";
-            if (!expr.isEmpty()) {
-                char l = expr.charAt(expr.length() - 1);
-                if (isDigit(l) || l == ')' || l == '%' || l == '!' || l == 'I' || l == 'e') {
-                    expr += "*";
-                }
-            }
-            expr += token;
-            show();
+            if (valueNeedsStar) insertAtCursor("*");
+            insertAtCursor(s.equals("PI") ? "PI" : "e");
             return;
         }
         if (isFuncKey(k)) {
-            String token = k.toUpperCase() + "(";
-            if (!expr.isEmpty()) {
-                char l = expr.charAt(expr.length() - 1);
-                if (isDigit(l) || l == ')' || l == '%' || l == '!' || l == 'I' || l == 'e') {
-                    expr += "*";
-                }
-            }
-            if (expr.length() + token.length() <= 60) {
-                expr += token;
-                show();
-            }
+            if (valueNeedsStar) insertAtCursor("*");
+            insertAtCursor(k.toUpperCase() + "(");
             return;
         }
         if (k.equals(".")) {
-            int j = expr.length();
+            int j = cursor;
             while (j > 0 && (isDigit(expr.charAt(j - 1)) || expr.charAt(j - 1) == '.')) j--;
-            if (expr.indexOf('.', j) >= 0) return;
-            boolean newNum = j == expr.length();
-            maybeImplicitStar();
-            expr += newNum ? "0." : ".";
-            show();
+            int m = cursor;
+            while (m < expr.length() && (isDigit(expr.charAt(m)) || expr.charAt(m) == '.')) m++;
+            if (expr.substring(j, m).indexOf('.') >= 0) return;
+            if (needsStar) insertAtCursor("*");
+            insertAtCursor(isDigit(before) || isDigit(after) ? "." : "0.");
             return;
         }
         if (k.equals("(")) {
-            if (!expr.isEmpty()) {
-                char l = expr.charAt(expr.length() - 1);
-                if (isDigit(l) || l == ')' || l == '%' || l == '!' || l == 'I' || l == 'e') {
-                    expr += "*";
-                }
-            }
-            expr += "(";
-            show();
+            if (valueNeedsStar) insertAtCursor("*");
+            insertAtCursor("(");
             return;
         }
         if (k.equals(")")) {
-            if (countChar(expr, '(') > countChar(expr, ')') && !endsWithOpOrOpen(expr)) {
-                expr += ")";
-                show();
+            if (countChar(expr, '(') > countChar(expr, ')') && !leftIsOp) {
+                insertAtCursor(")");
             }
             return;
         }
         if (s.equals("SQRT")) {
-            if (!expr.isEmpty()) {
-                char l = expr.charAt(expr.length() - 1);
-                if (isDigit(l) || l == ')' || l == '%' || l == '!' || l == 'I' || l == 'e') {
-                    expr += "*";
-                }
-            }
-            expr += "SQRT";
-            show();
+            if (valueNeedsStar) insertAtCursor("*");
+            insertAtCursor("SQRT");
             return;
         }
         if (k.equals("!")) {
-            if (!expr.isEmpty() && !endsWithOpOrOpen(expr)) {
-                expr += "!";
-                show();
-            }
+            if (cursor > 0 && !leftIsOp) insertAtCursor("!");
+            return;
+        }
+        if (k.equals(SQ_LABEL) || k.equals(CUBE_LABEL)
+                || k.equals(INV_LABEL) || k.equals(NROOT_LABEL)) {
+            if (cursor > 0 && !leftIsOp) insertAtCursor(sym(k));
             return;
         }
         // Operators: + - * / % ^
         if ("+-*/%^".contains(k)) {
-            if (expr.isEmpty()) {
-                if (k.equals("-")) { expr = "-"; show(); }
+            if (cursor == 0) {
+                if (k.equals("-")) insertAtCursor("-");
                 return;
             }
-            if (expr.equals("-")) return;
-            char l = expr.charAt(expr.length() - 1);
-            if (l == '(') {
-                if (k.equals("-")) { expr += "-"; show(); }
+            if (before == '(' || (cursor >= 4
+                    && expr.substring(cursor - 4, cursor).equals("SQRT"))) {
+                if (k.equals("-")) insertAtCursor("-");
                 return;
             }
-            if (expr.endsWith("SQRT")) {
-                if (k.equals("-")) { expr += "-"; show(); }
-                return;
-            }
-            if ("+-*/^".indexOf(l) >= 0) {
-                if (l == '-' && expr.length() >= 2) {
-                    char p = expr.charAt(expr.length() - 2);
+            if ("+-*/^".indexOf(before) >= 0) {
+                if (before == '-' && cursor >= 2) {
+                    char p = expr.charAt(cursor - 2);
                     if ("+-*/^".indexOf(p) >= 0) {
                         if (k.equals("-")) return;
-                        expr = expr.substring(0, expr.length() - 2) + k;
+                        expr = expr.substring(0, cursor - 2) + k + expr.substring(cursor);
+                        cursor -= 1;
                         show();
                         return;
                     }
                     if (p == '(') {
                         if (k.equals("-")) return;
-                        expr = expr.substring(0, expr.length() - 1);
+                        expr = expr.substring(0, cursor - 1) + expr.substring(cursor);
+                        cursor -= 1;
                         show();
                         return;
                     }
                 }
-                if (k.equals("-") && (l == '*' || l == '/' || l == '^')) {
-                    expr += "-";
-                    show();
+                if (k.equals("-") && (before == '*' || before == '/' || before == '^')) {
+                    insertAtCursor("-");
                 } else {
-                    expr = expr.substring(0, expr.length() - 1) + k;
+                    expr = expr.substring(0, cursor - 1) + k + expr.substring(cursor);
                     show();
                 }
                 return;
             }
-            expr += k;
-            show();
+            insertAtCursor(k);
         }
     }
 
-    // Deletes multi-character tokens (SQRT, SIN(, COS(, TAN(, LN(, PI) cleanly in one tap.
+    private void insertAtCursor(String text) {
+        if (expr.length() + text.length() > 60) return;
+        expr = expr.substring(0, cursor) + text + expr.substring(cursor);
+        cursor += text.length();
+        show();
+    }
+
+    // Deletes multi-character tokens (SQRT, ASIN(, SINH(, PI) cleanly in one tap.
     private static String stripLastToken(String s) {
-        String[] multiTokens = { "SQRT", "SIN(", "COS(", "TAN(", "LOG(", "LN(", "PI" };
+        String[] multiTokens = {
+                "ASIN(", "ACOS(", "ATAN(", "SINH(", "COSH(", "TANH(",
+                "SQRT", "SIN(", "COS(", "TAN(", "LOG(", "LN(", "ABS(", "EXP(", "PI"
+        };
         for (String tok : multiTokens) {
             if (s.endsWith(tok)) {
                 return s.substring(0, s.length() - tok.length());
@@ -995,19 +1789,19 @@ public class CalcActivity extends Activity {
 
     private static boolean isFuncKey(String k) {
         return k.equals("sin") || k.equals("cos") || k.equals("tan")
-                || k.equals("ln") || k.equals("log");
+                || k.equals("ln") || k.equals("log")
+                || k.equals("asin") || k.equals("acos") || k.equals("atan")
+                || k.equals("sinh") || k.equals("cosh") || k.equals("tanh")
+                || k.equals("abs") || k.equals("exp");
     }
 
     private void recordSessionHistory(String entry) {
-        sessionHistory.remove(entry);
-        sessionHistory.add(entry);
-        while (sessionHistory.size() > 8) {
-            sessionHistory.remove(0);
-        }
-        rebuildHistoryStrip();
+        settings.addHistory(entry);
+        settings.save(this);
+        HistoryWidgetProvider.refreshAll(this);
     }
 
-    private static String autoCloseParens(String s) {
+    static String autoCloseParens(String s) {
         int open = countChar(s, '(') - countChar(s, ')');
         if (open <= 0 || endsWithOpOrOpen(s)) return s;
         StringBuilder sb = new StringBuilder(s);
@@ -1023,13 +1817,6 @@ public class CalcActivity extends Activity {
         return c >= '0' && c <= '9';
     }
 
-    private void maybeImplicitStar() {
-        if (!expr.isEmpty()) {
-            char l = expr.charAt(expr.length() - 1);
-            if (l == ')' || l == '%' || l == '!' || l == 'I' || l == 'e') expr += "*";
-        }
-    }
-
     private static int countChar(String s, char c) {
         int n = 0;
         for (int i = 0; i < s.length(); i++) if (s.charAt(i) == c) n++;
@@ -1042,7 +1829,7 @@ public class CalcActivity extends Activity {
         return l == '(' || "+-*/^".indexOf(l) >= 0;
     }
 
-    private static String trim(double d) {
+    static String trim(double d) {
         if (Double.isNaN(d) || Double.isInfinite(d)) return "Error";
         if (d == (long) d) return Long.toString((long) d);
         return new BigDecimal(d)
@@ -1052,27 +1839,18 @@ public class CalcActivity extends Activity {
     }
 
     private void refreshAll() {
-        rebuildHistoryStrip();
-        if (fresh && !expr.isEmpty()) {
-            final int[] t = THEMES[themeIdx];
-            exprView.setText(lastHistoryLine);
-            fitHistory(lastHistoryLine);
-            disp.setTextColor(t[T_TEXT]);
-            String formatted = formatNumberWithCommas(expr);
-            disp.setText(formatted);
-            fitDisplay(formatted);
-            refreshEqState();
-        } else {
-            show();
-        }
+        show();
     }
 
     private void show() {
         final int[] t = THEMES[themeIdx];
         disp.setTextColor(t[T_TEXT]);
+        if (cursor < 0) cursor = 0;
+        if (cursor > expr.length()) cursor = expr.length();
 
         if (expr.isEmpty()) {
             disp.setText("0");
+            lastRawMap = new int[] { 0 };
             fitDisplay("0");
             exprView.setText(lastHistoryLine);
             fitHistory(lastHistoryLine);
@@ -1080,34 +1858,26 @@ public class CalcActivity extends Activity {
             return;
         }
 
-        SpannableStringBuilder styled = buildStyledDisplay(expr, t);
-        disp.setText(styled);
-        fitDisplay(styled.toString());
+        Styled styled = buildStyledDisplay(expr, t, editing ? cursor : -1);
+        disp.setText(styled.text);
+        lastRawMap = styled.rawMap;
+        fitDisplay(styled.text.toString());
 
-        // Compute instant live preview when the expression contains an operation
-        String live = computeLivePreview(expr);
-        exprView.setText(live);
-        fitHistory(live);
+        if (fresh) {
+            exprView.setText(lastHistoryLine);
+            fitHistory(lastHistoryLine);
+        } else {
+            String live = computeLivePreview(expr);
+            exprView.setText(live);
+            fitHistory(live);
+        }
         refreshEqState();
     }
 
-    // Evaluates a live preview only when the expression has an operator/function
-    // and forms a complete valid mathematical expression.
+    // Evaluates a live preview only when the expression forms a complete,
+    // valid mathematical expression (auto-closing any open brackets).
     private String computeLivePreview(String raw) {
         if (raw.isEmpty() || endsWithOpOrOpen(raw)) return "";
-        boolean hasOp = false;
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            if ("+-*/%^!()".indexOf(c) >= 0 && !(i == 0 && c == '-')) {
-                hasOp = true;
-                break;
-            }
-        }
-        if (!hasOp && !raw.contains("SQRT") && !raw.contains("SIN")
-                && !raw.contains("COS") && !raw.contains("TAN")
-                && !raw.contains("LN") && !raw.contains("PI") && !raw.contains("e")) {
-            return "";
-        }
         try {
             String closed = autoCloseParens(raw);
             String res = trim(Expr.eval(closed, degMode));
@@ -1118,91 +1888,154 @@ public class CalcActivity extends Activity {
         }
     }
 
+    // Styled readout text plus a map from every rendered character back to the
+    // raw expression index (so a tap can place the caret exactly).
+    private static final class Styled {
+        final SpannableStringBuilder text;
+        final int[] rawMap;
+
+        Styled(SpannableStringBuilder text, int[] rawMap) {
+            this.text = text;
+            this.rawMap = rawMap;
+        }
+    }
+
     // Builds a rich typographic Spannable with thousands grouping, colored operators,
-    // and translucent ghost closing parentheses.
-    private SpannableStringBuilder buildStyledDisplay(String raw, int[] t) {
+    // translucent ghost closing parentheses and a caret at the raw cursor index.
+    private Styled buildStyledDisplay(String raw, int[] t, int caret) {
         SpannableStringBuilder sb = new SpannableStringBuilder();
+        ArrayList<Integer> map = new ArrayList<Integer>();
         int i = 0, n = raw.length();
         while (i < n) {
-            if (raw.startsWith("SQRT", i)) {
-                appendColored(sb, "\u221A", t[T_SCI_TX]);
-                i += 4;
-            } else if (raw.startsWith("SIN(", i)) {
-                appendColored(sb, "sin(", t[T_SCI_TX]);
-                i += 4;
-            } else if (raw.startsWith("COS(", i)) {
-                appendColored(sb, "cos(", t[T_SCI_TX]);
-                i += 4;
-            } else if (raw.startsWith("TAN(", i)) {
-                appendColored(sb, "tan(", t[T_SCI_TX]);
-                i += 4;
-            } else if (raw.startsWith("LN(", i)) {
-                appendColored(sb, "ln(", t[T_SCI_TX]);
-                i += 3;
-            } else if (raw.startsWith("PI", i)) {
-                appendColored(sb, "\u03C0", t[T_SCI_TX]);
-                i += 2;
-            } else {
-                char c = raw.charAt(i);
-                if (isDigit(c) || c == '.') {
-                    int start = i;
-                    while (i < n && (isDigit(raw.charAt(i)) || raw.charAt(i) == '.'
-                            || raw.charAt(i) == 'E'
-                            || ((raw.charAt(i) == '+' || raw.charAt(i) == '-')
-                                && i > start && raw.charAt(i - 1) == 'E'))) {
-                        i++;
-                    }
-                    sb.append(formatNumberWithCommas(raw.substring(start, i)));
-                } else if (c == '*') {
-                    appendColored(sb, " \u00D7 ", t[T_SCI_TX]);
-                    i++;
-                } else if (c == '/') {
-                    appendColored(sb, " \u00F7 ", t[T_SCI_TX]);
-                    i++;
-                } else if (c == '+') {
-                    appendColored(sb, " + ", t[T_SCI_TX]);
-                    i++;
-                } else if (c == '-') {
-                    boolean unary = (i == 0) || "(+-*/^".indexOf(raw.charAt(i - 1)) >= 0
-                            || raw.startsWith("SQRT", Math.max(0, i - 4));
-                    appendColored(sb, unary ? "\u2212" : " \u2212 ", t[T_SCI_TX]);
-                    i++;
-                } else if (c == '^' || c == '%' || c == '!') {
-                    appendColored(sb, String.valueOf(c), t[T_SCI_TX]);
-                    i++;
-                } else if (c == '(' || c == ')') {
-                    appendColored(sb, String.valueOf(c), t[T_MUTED]);
-                    i++;
-                } else {
-                    sb.append(c);
-                    i++;
+            String[][] tokens = {
+                    { "ASIN(", "asin(" }, { "ACOS(", "acos(" }, { "ATAN(", "atan(" },
+                    { "SINH(", "sinh(" }, { "COSH(", "cosh(" }, { "TANH(", "tanh(" },
+                    { "SQRT", "\u221A" }, { "SIN(", "sin(" }, { "COS(", "cos(" },
+                    { "TAN(", "tan(" }, { "LOG(", "log(" }, { "LN(", "ln(" },
+                    { "ABS(", "abs(" }, { "EXP(", "exp(" }, { "PI", "\u03C0" }
+            };
+            String token = null, rendered = null;
+            for (String[] pair : tokens) {
+                if (raw.startsWith(pair[0], i)) {
+                    token = pair[0];
+                    rendered = pair[1];
+                    break;
                 }
+            }
+            if (token != null) {
+                appendMapped(sb, map, rendered, t[T_SCI_TX], i, i + token.length());
+                i += token.length();
+                continue;
+            }
+            char c = raw.charAt(i);
+            if (isDigit(c) || c == '.') {
+                int start = i;
+                while (i < n) {
+                    char ch = raw.charAt(i);
+                    if (isDigit(ch) || ch == '.') { i++; continue; }
+                    if (ch == 'E' && i > start) { i++; continue; }
+                    if ((ch == '+' || ch == '-') && i > start && raw.charAt(i - 1) == 'E') { i++; continue; }
+                    break;
+                }
+                appendNumberMapped(sb, map, raw.substring(start, i), start);
+            } else if (c == '*') {
+                appendMapped(sb, map, " \u00D7 ", t[T_SCI_TX], i, i + 1);
+                i++;
+            } else if (c == '/') {
+                appendMapped(sb, map, " \u00F7 ", t[T_SCI_TX], i, i + 1);
+                i++;
+            } else if (c == '+') {
+                appendMapped(sb, map, " + ", t[T_SCI_TX], i, i + 1);
+                i++;
+            } else if (c == '-') {
+                boolean unary = (i == 0) || "(+-*/^".indexOf(raw.charAt(i - 1)) >= 0
+                        || raw.startsWith("SQRT", Math.max(0, i - 4));
+                appendMapped(sb, map, unary ? "\u2212" : " \u2212 ", t[T_SCI_TX], i, i + 1);
+                i++;
+            } else if (c == '^' || c == '%' || c == '!') {
+                appendMapped(sb, map, String.valueOf(c), t[T_SCI_TX], i, i + 1);
+                i++;
+            } else if (c == '(' || c == ')') {
+                appendMapped(sb, map, String.valueOf(c), t[T_MUTED], i, i + 1);
+                i++;
+            } else {
+                appendMapped(sb, map, String.valueOf(c), t[T_TEXT], i, i + 1);
+                i++;
             }
         }
         // Preview ghost closing parentheses so the user sees auto-balance in real time
         int open = countChar(raw, '(') - countChar(raw, ')');
         if (open > 0 && !endsWithOpOrOpen(raw)) {
-            StringBuilder ghosts = new StringBuilder();
-            for (int k = 0; k < open; k++) ghosts.append(')');
             int ghostColor = (t[T_MUTED] & 0x00FFFFFF) | 0x55000000;
-            appendColored(sb, ghosts.toString(), ghostColor);
+            for (int k = 0; k < open; k++) {
+                appendMapped(sb, map, ")", ghostColor, raw.length(), raw.length());
+            }
         }
-        return sb;
+        // Caret: a thin bar inserted at the rendered position matching the raw index.
+        if (caret >= 0) {
+            int styledCaret = 0;
+            while (styledCaret < map.size() && map.get(styledCaret) < caret) styledCaret++;
+            sb.insert(styledCaret, "|");
+            map.add(styledCaret, caret);
+            sb.setSpan(new ForegroundColorSpan(t[T_SCI_TX]), styledCaret, styledCaret + 1,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+
+        int[] rawMap = new int[map.size() + 1];
+        for (int k = 0; k < map.size(); k++) rawMap[k] = map.get(k);
+        rawMap[map.size()] = raw.length();
+        return new Styled(sb, rawMap);
     }
 
-    private static void appendColored(SpannableStringBuilder sb, String text, int color) {
+    private static void appendMapped(SpannableStringBuilder sb, ArrayList<Integer> map,
+            String text, int color, int rawStart, int rawEnd) {
         int start = sb.length();
         sb.append(text);
-        sb.setSpan(new ForegroundColorSpan(color), start, sb.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int span = Math.max(1, rawEnd - rawStart);
+        for (int j = 0; j < text.length(); j++) {
+            int r;
+            if (span == text.length()) r = rawStart + j;
+            else r = j < text.length() / 2 ? rawStart : rawEnd;
+            map.add(r);
+        }
+        if (color != 0) {
+            sb.setSpan(new ForegroundColorSpan(color), start, sb.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
     }
 
-    private static String prettifyPlain(String raw) {
-        return raw.replace("SQRT", "\u221A")
+    private static void appendNumberMapped(SpannableStringBuilder sb, ArrayList<Integer> map,
+            String rawNum, int rawStart) {
+        boolean sci = rawNum.contains("E") || rawNum.contains("e");
+        int dot = rawNum.indexOf('.');
+        int intLen = dot >= 0 ? dot : rawNum.length();
+        for (int idx = 0; idx < rawNum.length(); idx++) {
+            char ch = rawNum.charAt(idx);
+            if (!sci && idx > 0 && idx < intLen && (intLen - idx) % 3 == 0
+                    && Character.isDigit(ch)) {
+                sb.append(',');
+                map.add(rawStart + idx);
+            }
+            sb.append(ch);
+            map.add(rawStart + idx);
+        }
+    }
+
+    static String prettifyPlain(String raw) {
+        return raw.replace("ASIN(", "asin(")
+                .replace("ACOS(", "acos(")
+                .replace("ATAN(", "atan(")
+                .replace("SINH(", "sinh(")
+                .replace("COSH(", "cosh(")
+                .replace("TANH(", "tanh(")
+                .replace("SQRT", "\u221A")
                 .replace("SIN(", "sin(")
                 .replace("COS(", "cos(")
                 .replace("TAN(", "tan(")
+                .replace("LOG(", "log(")
                 .replace("LN(", "ln(")
+                .replace("ABS(", "abs(")
+                .replace("EXP(", "exp(")
                 .replace("PI", "\u03C0")
                 .replace("*", "\u00D7")
                 .replace("/", "\u00F7")
@@ -1210,7 +2043,7 @@ public class CalcActivity extends Activity {
     }
 
     // Adds thousands separators to plain integer portions without altering scientific E notation.
-    private static String formatNumberWithCommas(String num) {
+    static String formatNumberWithCommas(String num) {
         if (num == null || num.isEmpty() || num.contains("E") || num.contains("e")
                 || num.equals("Error")) {
             return num;
@@ -1279,9 +2112,17 @@ public class CalcActivity extends Activity {
         }
 
         static double eval(String str, boolean deg) throws Exception {
+            // Longest function names first so ASIN/SINH are not eaten by SIN,
+            // ATAN by TAN, COSH by COS.
             String norm = str
                     .replace("SQRT", "R")
                     .replace("\u221A", "R")
+                    .replace("ASIN", "a").replace("asin", "a")
+                    .replace("ACOS", "b").replace("acos", "b")
+                    .replace("ATAN", "d").replace("atan", "d")
+                    .replace("SINH", "h").replace("sinh", "h")
+                    .replace("COSH", "o").replace("cosh", "o")
+                    .replace("TANH", "j").replace("tanh", "j")
                     .replace("SIN", "S")
                     .replace("sin", "S")
                     .replace("COS", "C")
@@ -1292,6 +2133,8 @@ public class CalcActivity extends Activity {
                     .replace("log", "G")
                     .replace("LN", "L")
                     .replace("ln", "L")
+                    .replace("ABS", "v").replace("abs", "v")
+                    .replace("EXP", "x").replace("exp", "x")
                     .replace("PI", "P")
                     .replace("\u03C0", "P")
                     .replace("\u00D7", "*")
@@ -1348,6 +2191,23 @@ public class CalcActivity extends Activity {
                     double v = parseSigned();
                     if (v < 0) throw new Exception("sqrt");
                     return Math.sqrt(v);
+                }
+                if (c == 'a' || c == 'b' || c == 'd' || c == 'h'
+                        || c == 'o' || c == 'j' || c == 'v' || c == 'x') {
+                    pos++;
+                    double v = parseSigned();
+                    if (c == 'v') return Math.abs(v);
+                    if (c == 'x') return Math.exp(v);
+                    if (c == 'h') return Math.sinh(v);
+                    if (c == 'o') return Math.cosh(v);
+                    if (c == 'j') return Math.tanh(v);
+                    if (c == 'a' || c == 'b') {
+                        if (v < -1 || v > 1) throw new Exception("asin/acos domain");
+                        double r = c == 'a' ? Math.asin(v) : Math.acos(v);
+                        return deg ? Math.toDegrees(r) : r;
+                    }
+                    double r = Math.atan(v);
+                    return deg ? Math.toDegrees(r) : r;
                 }
                 if (c == 'S' || c == 'C' || c == 'T' || c == 'L' || c == 'G') {
                     pos++;
@@ -1636,6 +2496,43 @@ public class CalcActivity extends Activity {
             float cx = l + s * 0.65f, cy = (t + bot) / 2f, d = s * 0.095f;
             canvas.drawLine(cx - d, cy - d, cx + d, cy + d, paint);
             canvas.drawLine(cx + d, cy - d, cx - d, cy + d, paint);
+        }
+
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { paint.setColorFilter(cf); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    // Drawn gear: ring plus eight teeth (zero font dependencies).
+    static class GearIcon extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int size;
+
+        GearIcon(int color, int sizePx) {
+            this.size = sizePx;
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, sizePx * 0.10f));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override public int getIntrinsicWidth() { return size; }
+        @Override public int getIntrinsicHeight() { return size; }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float s = Math.min(b.width(), b.height());
+            float cx = b.left + b.width() / 2f, cy = b.top + b.height() / 2f;
+            float r = s * 0.26f;
+            canvas.drawCircle(cx, cy, r, paint);
+            float inner = r * 1.15f, outer = r * 1.62f;
+            for (int i = 0; i < 8; i++) {
+                double a = Math.toRadians(i * 45);
+                float dx = (float) Math.cos(a), dy = (float) Math.sin(a);
+                canvas.drawLine(cx + dx * inner, cy + dy * inner,
+                        cx + dx * outer, cy + dy * outer, paint);
+            }
         }
 
         @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }

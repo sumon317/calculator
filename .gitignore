@@ -12,3 +12,4 @@
 *.idsig
 *.jks
 *.keystore
+keystore.properties

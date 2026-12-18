@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_converter_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@drawable/widget_bg"
+    android:padding="12dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.16"
+        android:text="CONVERTER"
+        android:textColor="#A78F76"
+        android:textSize="9sp" />
+
+    <TextView
+        android:id="@+id/widget_converter_body"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:ellipsize="start"
+        android:maxLines="2"
+        android:paddingTop="6dp"
+        android:text="1 L = 1000 mL"
+        android:textColor="#F7EFE4"
+        android:textSize="16sp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="3dp"
+        android:text="tap to open the app"
+        android:textColor="#A78F76"
+        android:textSize="9sp" />
+</LinearLayout>
